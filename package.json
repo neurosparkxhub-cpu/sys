@@ -1,0 +1,15 @@
+{
+  "name": "ghostchat-backend",
+  "version": "1.0.0",
+  "description": "Fast real-time ephemeral chat & WebRTC signaling server with auto-delete",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "ioredis": "^5.4.1",
+    "socket.io": "^4.7.5"
+  }
+}
