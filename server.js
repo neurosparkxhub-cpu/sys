@@ -2,21 +2,47 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
-const crypto = require('crypto');
+
+// Optional Firebase Admin SDK (no permanent storage; only in-memory push token map)
+let adminMessaging = null;
+try {
+  const admin = require('firebase-admin');
+  const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (rawJson && rawJson.trim().length > 0) {
+    const cred = JSON.parse(rawJson);
+    if (!admin.apps.length) {
+      admin.initializeApp({
+        credential: admin.credential.cert(cred),
+      });
+    }
+    adminMessaging = admin.messaging();
+    console.log('Firebase Admin push wake-up enabled');
+  }
+} catch (err) {
+  console.log('Firebase Admin optional init skipped:', err.message);
+}
 
 const app = express();
 app.use(cors());
+app.use(express.json());
 
-app.get('/', (req, res) => {
-  res.send('Ghost E2EE Ephemeral Server is Running 100% Online (Zero Disk Storage)');
+const MAX_MESSAGE_AGE_MS = 24 * 60 * 60 * 1000;
+
+app.get('/', (_req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'Ghost Ephemeral Relay (Zero Disk Storage, Max 24h TTL)',
+    fcmEnabled: Boolean(adminMessaging),
+    now: Date.now(),
+  });
 });
 
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: '*', methods: ['GET', 'POST'] },
-  maxHttpBufferSize: 50 * 1024 * 1024, // 50 MB for encrypted videos/images/voice/files
-  pingTimeout: 60000,
-  pingInterval: 25000,
+  maxHttpBufferSize: 50 * 1024 * 1024,
+  pingInterval: 10000,
+  pingTimeout: 25000,
 });
 
 // Pure in-memory store ONLY (zero database, zero disk storage)
@@ -24,13 +50,13 @@ const io = new Server(server, {
 //   timerMs: number,
 //   messages: Map<msgId, msgObj>,
 //   sockets: Map<socketId, { name, deviceId, isBackground }>,
-//   profiles: Map<deviceId, { name, deviceId, isOnline, lastSeenAt, battery, networkType, wifiName }>
+//   profiles: Map<deviceId, { name, deviceId, isOnline, lastSeenAt, battery, networkType, wifiName, carrier, fcmToken }>
 // }
 const rooms = new Map();
 
 function getRoomId(username, password) {
   const raw = `${String(username).trim().toLowerCase()}::${String(password)}`;
-  return crypto.createHash('sha256').update(raw).digest('hex');
+  return Buffer.from(raw).toString('base64');
 }
 
 function getOrCreateRoom(roomId) {
@@ -46,75 +72,93 @@ function getOrCreateRoom(roomId) {
 }
 
 function getOnlineForegroundUsers(room) {
-  const names = new Set();
-  for (const info of room.sockets.values()) {
-    if (!info.isBackground && info.name) {
-      names.add(info.name);
+  const list = [];
+  for (const s of room.sockets.values()) {
+    if (!s.isBackground) {
+      list.push({ name: s.name, deviceId: s.deviceId });
     }
   }
-  return Array.from(names);
+  return list;
 }
 
 function getProfilesList(room) {
-  return Array.from(room.profiles.values());
+  return Array.from(room.profiles.values()).map((p) => {
+    const { fcmToken, ...safeProfile } = p;
+    return safeProfile;
+  });
 }
 
-// Dual-timer + 24-hour max RAM wipe sweep every 500ms:
-// 1) Sender's copy expires at senderExpiresAt (starts immediately on send)
-// 2) Receiver's copy expires at receiverExpiresAt (starts ONLY after receiver sees the message)
-// 3) If NOT seen within 24 hours, permanently delete from server RAM!
-const MAX_UNSEEN_TTL_MS = 24 * 60 * 60 * 1000;
-
-setInterval(() => {
-  const now = Date.now();
-  for (const [roomId, room] of rooms.entries()) {
-    const senderExpiredIds = [];
-    const receiverExpiredIds = [];
-
-    for (const [msgId, msg] of room.messages.entries()) {
-      if (!msg.senderDeleted && msg.senderExpiresAt <= now) {
-        msg.senderDeleted = true;
-        senderExpiredIds.push(msgId);
-      }
-      if (!msg.receiverDeleted && msg.receiverExpiresAt !== null && msg.receiverExpiresAt <= now) {
-        msg.receiverDeleted = true;
-        receiverExpiredIds.push(msgId);
-      }
-
-      // Hard 24-hour wipe if unseen, OR wipe immediately once both sides expired
-      const expired24h = (now - msg.createdAt) >= MAX_UNSEEN_TTL_MS;
-      if ((msg.senderDeleted && msg.receiverDeleted) || expired24h) {
-        room.messages.delete(msgId);
-      }
-    }
-
-    if (senderExpiredIds.length > 0 || receiverExpiredIds.length > 0) {
-      for (const [sockId, info] of room.sockets.entries()) {
-        if (senderExpiredIds.length > 0) {
-          io.to(sockId).emit('messages_expired_for_sender', { ids: senderExpiredIds, deviceId: info.deviceId });
-        }
-        if (receiverExpiredIds.length > 0) {
-          io.to(sockId).emit('messages_expired_for_receiver', { ids: receiverExpiredIds, deviceId: info.deviceId });
-        }
+async function sendWakePushToRoomPeers(room, senderDeviceId, kind) {
+  if (!adminMessaging) return;
+  const isTelemetry = kind === 'telemetry_ping';
+  const tokens = [];
+  for (const [devId, prof] of room.profiles.entries()) {
+    if (devId !== senderDeviceId && prof.fcmToken) {
+      if (isTelemetry || !prof.isOnline) {
+        tokens.push(prof.fcmToken);
       }
     }
   }
-}, 500);
+  for (const token of tokens) {
+    try {
+      if (isTelemetry) {
+        await adminMessaging.send({
+          token,
+          data: { kind: 'telemetry_ping' },
+          android: {
+            priority: 'high',
+          },
+        });
+      } else {
+        await adminMessaging.send({
+          token,
+          data: { kind: kind || 'message' },
+          android: {
+            priority: 'high',
+            notification: {
+              title: 'Ghost',
+              body: kind === 'call' ? 'Ghost incoming call...' : 'Ghost incoming...',
+              channelId: 'ghost_alerts',
+            },
+          },
+        });
+      }
+    } catch (_) {}
+  }
+}
 
 io.on('connection', (socket) => {
   let currentRoomId = null;
-  let currentName = 'User';
-  let currentDeviceId = socket.id;
-  let isBg = false;
+  let currentName = null;
+  let currentDeviceId = null;
 
-  socket.on('join_room', ({ name, username, password, deviceId, isBackground }) => {
-    if (!name || !username || !password) return;
-    currentName = String(name).trim();
-    currentDeviceId = deviceId ? String(deviceId) : socket.id;
-    isBg = Boolean(isBackground);
+  socket.on('register_fcm_token', ({ username, password, deviceId, fcmToken }) => {
+    const rid = currentRoomId || (username && password ? getRoomId(username, password) : null);
+    const devId = deviceId || currentDeviceId;
+    if (!rid || !devId || !fcmToken) return;
+    const room = getOrCreateRoom(rid);
+    const existing = room.profiles.get(devId) || {
+      name: currentName || 'User',
+      deviceId: devId,
+      isOnline: false,
+      lastSeenAt: Date.now(),
+      battery: null,
+      networkType: 'Unknown',
+      wifiName: '',
+      carrier: '',
+    };
+    existing.fcmToken = String(fcmToken);
+    room.profiles.set(devId, existing);
+  });
+
+  socket.on('join_room', ({ name, username, password, deviceId, isBackground, fcmToken }) => {
+    if (!username || !password) return;
+    currentName = String(name || 'User').trim() || 'User';
+    currentDeviceId = String(deviceId || socket.id);
     currentRoomId = getRoomId(username, password);
-    const room = getOrCreateRoom(currentRoomId);
+    const isBg = Boolean(isBackground);
 
+    const room = getOrCreateRoom(currentRoomId);
     socket.join(currentRoomId);
     room.sockets.set(socket.id, {
       name: currentName,
@@ -131,23 +175,21 @@ io.on('connection', (socket) => {
       battery: existing.battery ?? null,
       networkType: existing.networkType ?? 'Unknown',
       wifiName: existing.wifiName ?? '',
+      carrier: existing.carrier ?? '',
+      fcmToken: fcmToken ? String(fcmToken) : (existing.fcmToken ?? ''),
     });
 
     const now = Date.now();
-    const visibleMsgs = [];
-    for (const msg of room.messages.values()) {
-      if ((now - msg.createdAt) >= MAX_UNSEEN_TTL_MS) continue;
-      const isMine = msg.senderDeviceId === currentDeviceId || msg.senderName === currentName;
-      if (isMine && !msg.senderDeleted && msg.senderExpiresAt > now) {
-        visibleMsgs.push(msg);
-      } else if (!isMine && !msg.receiverDeleted && (msg.receiverExpiresAt === null || msg.receiverExpiresAt > now)) {
-        visibleMsgs.push(msg);
+    const activeMessages = [];
+    for (const m of room.messages.values()) {
+      if (now - m.createdAt < MAX_MESSAGE_AGE_MS) {
+        activeMessages.push(m);
       }
     }
 
     socket.emit('room_state', {
       timerMs: room.timerMs,
-      messages: visibleMsgs,
+      messages: activeMessages,
       onlineUsers: getOnlineForegroundUsers(room),
       profiles: getProfilesList(room),
     });
@@ -158,71 +200,91 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('device_telemetry', ({ battery, networkType, wifiName }) => {
+  socket.on('device_telemetry', ({ battery, networkType, wifiName, carrier }) => {
     if (!currentRoomId) return;
     const room = rooms.get(currentRoomId);
     if (!room) return;
     const existing = room.profiles.get(currentDeviceId) || { name: currentName, deviceId: currentDeviceId };
     room.profiles.set(currentDeviceId, {
       ...existing,
-      name: currentName,
-      battery: battery ?? existing.battery,
-      networkType: networkType || existing.networkType,
-      wifiName: wifiName ?? existing.wifiName,
+      battery: battery !== undefined ? battery : (existing.battery ?? null),
+      networkType: networkType !== undefined ? networkType : (existing.networkType ?? 'Unknown'),
+      wifiName: wifiName !== undefined ? wifiName : (existing.wifiName ?? ''),
+      carrier: carrier !== undefined ? carrier : (existing.carrier ?? ''),
+      lastSeenAt: Date.now(),
     });
+
     io.to(currentRoomId).emit('profiles_updated', {
       profiles: getProfilesList(room),
     });
   });
 
-  socket.on('typing', ({ isTyping }) => {
-    if (!currentRoomId || isBg) return;
+  socket.on('request_partner_telemetry', () => {
+    if (!currentRoomId) return;
+    const room = rooms.get(currentRoomId);
+    if (!room) return;
+    socket.to(currentRoomId).emit('request_telemetry', { fromDeviceId: currentDeviceId });
+    sendWakePushToRoomPeers(room, currentDeviceId, 'telemetry_ping');
+  });
+
+  socket.on('typing', (data) => {
+    if (!currentRoomId) return;
     socket.to(currentRoomId).emit('partner_typing', {
-      name: currentName,
-      isTyping: Boolean(isTyping),
+      ...data,
+      fromName: currentName,
+      fromDeviceId: currentDeviceId,
     });
   });
 
   socket.on('set_timer', ({ timerMs }) => {
     if (!currentRoomId) return;
-    const room = getOrCreateRoom(currentRoomId);
-    room.timerMs = Number(timerMs) || 10000;
-    io.to(currentRoomId).emit('timer_updated', {
-      timerMs: room.timerMs,
-      by: currentName,
-    });
+    const room = rooms.get(currentRoomId);
+    if (!room) return;
+    const parsed = Number(timerMs);
+    if (!Number.isFinite(parsed) || parsed < 1000 || parsed > 3600000) return;
+    room.timerMs = parsed;
+    io.to(currentRoomId).emit('timer_updated', { timerMs: room.timerMs });
   });
 
-  // Server stores ONLY E2EE ciphertext blob (encryptedBlob), never plaintext!
-  socket.on('send_message', (payload, ackCallback) => {
-    if (!currentRoomId) return;
-    const room = getOrCreateRoom(currentRoomId);
+  socket.on('send_message', ({ clientMsgId, encryptedBlob, timerMs }) => {
+    if (!currentRoomId || !encryptedBlob) return;
+    const room = rooms.get(currentRoomId);
+    if (!room) return;
+
     const now = Date.now();
-    const msgTimerMs = Number(payload.timerMs) || room.timerMs;
-    const clientMsgId = payload.clientMsgId || `m_${now}_${Math.random().toString(36).slice(2, 8)}`;
+    const usedTimer = Number(timerMs) > 0 ? Number(timerMs) : room.timerMs;
+    const msgId = clientMsgId || `m_${now}_${Math.random().toString(36).slice(2, 8)}`;
+
+    const hasPeerInRoom = Array.from(room.sockets.values()).some(
+      (s) => s.deviceId !== currentDeviceId
+    );
 
     const msg = {
-      id: clientMsgId,
+      id: msgId,
       senderName: currentName,
       senderDeviceId: currentDeviceId,
-      encryptedBlob: payload.encryptedBlob || '', // End-to-End Encrypted payload
-      timerMs: msgTimerMs,
+      encryptedBlob,
+      timerMs: usedTimer,
       createdAt: now,
-      senderExpiresAt: now + msgTimerMs,
+      senderExpiresAt: now + usedTimer,
       receiverExpiresAt: null,
       seenAt: null,
-      status: 'sent',
+      status: hasPeerInRoom ? 'delivered' : 'sent',
       senderDeleted: false,
       receiverDeleted: false,
     };
 
-    room.messages.set(msg.id, msg);
+    room.messages.set(msgId, msg);
 
-    if (typeof ackCallback === 'function') {
-      ackCallback({ ok: true, id: msg.id, createdAt: now, senderExpiresAt: msg.senderExpiresAt });
-    }
+    socket.emit('server_ack', {
+      clientMsgId: msgId,
+      id: msgId,
+      status: msg.status,
+      senderExpiresAt: msg.senderExpiresAt,
+    });
 
     io.to(currentRoomId).emit('new_message', msg);
+    sendWakePushToRoomPeers(room, currentDeviceId, 'message');
   });
 
   socket.on('message_delivered', ({ messageId }) => {
@@ -249,12 +311,11 @@ io.on('connection', (socket) => {
     const msg = room.messages.get(messageId);
     if (!msg || msg.senderDeviceId === currentDeviceId) return;
 
-    const now = Date.now();
     if (msg.status !== 'seen') {
+      const now = Date.now();
       msg.status = 'seen';
       msg.seenAt = now;
-      msg.receiverExpiresAt = now + (msg.timerMs || room.timerMs);
-
+      msg.receiverExpiresAt = now + msg.timerMs;
       io.to(currentRoomId).emit('message_status', {
         id: msg.id,
         status: 'seen',
@@ -266,72 +327,141 @@ io.on('connection', (socket) => {
 
   socket.on('wipe_all', () => {
     if (!currentRoomId) return;
-    const room = getOrCreateRoom(currentRoomId);
+    const room = rooms.get(currentRoomId);
+    if (!room) return;
     room.messages.clear();
     io.to(currentRoomId).emit('wiped');
   });
 
-  // WebRTC Signaling
+  socket.on('rtc_ringing', () => {
+    if (!currentRoomId) return;
+    socket.to(currentRoomId).emit('rtc_ringing', { fromDeviceId: currentDeviceId });
+  });
+
   socket.on('rtc_offer', (data) => {
     if (!currentRoomId) return;
+    const room = rooms.get(currentRoomId);
     socket.to(currentRoomId).emit('rtc_offer', {
       ...data,
       fromName: currentName,
       fromDeviceId: currentDeviceId,
     });
+    if (room) {
+      sendWakePushToRoomPeers(room, currentDeviceId, 'call');
+    }
   });
 
   socket.on('rtc_answer', (data) => {
     if (!currentRoomId) return;
-    socket.to(currentRoomId).emit('rtc_answer', data);
+    socket.to(currentRoomId).emit('rtc_answer', {
+      ...data,
+      fromDeviceId: currentDeviceId,
+    });
   });
 
   socket.on('rtc_ice', (data) => {
     if (!currentRoomId) return;
-    socket.to(currentRoomId).emit('rtc_ice', data);
+    socket.to(currentRoomId).emit('rtc_ice', {
+      ...data,
+      fromDeviceId: currentDeviceId,
+    });
   });
 
   socket.on('rtc_end', () => {
     if (!currentRoomId) return;
-    socket.to(currentRoomId).emit('rtc_end', { fromName: currentName });
+    socket.to(currentRoomId).emit('rtc_end', { fromDeviceId: currentDeviceId });
   });
 
   socket.on('rtc_reject', () => {
     if (!currentRoomId) return;
-    socket.to(currentRoomId).emit('rtc_reject', { fromName: currentName });
+    socket.to(currentRoomId).emit('rtc_reject', { fromDeviceId: currentDeviceId });
   });
 
   socket.on('disconnect', () => {
     if (!currentRoomId) return;
     const room = rooms.get(currentRoomId);
-    if (room) {
-      room.sockets.delete(socket.id);
-      if (!isBg) {
-        // Check if another foreground socket for this deviceId exists
-        let stillFg = false;
-        for (const info of room.sockets.values()) {
-          if (info.deviceId === currentDeviceId && !info.isBackground) {
-            stillFg = true;
-            break;
-          }
-        }
-        if (!stillFg) {
-          const prof = room.profiles.get(currentDeviceId);
-          if (prof) {
-            prof.isOnline = false;
-            prof.lastSeenAt = Date.now();
-          }
+    if (!room) return;
+
+    room.sockets.delete(socket.id);
+
+    if (currentDeviceId) {
+      let stillFg = false;
+      for (const s of room.sockets.values()) {
+        if (s.deviceId === currentDeviceId && !s.isBackground) {
+          stillFg = true;
+          break;
         }
       }
-      io.to(currentRoomId).emit('online_users', {
-        onlineUsers: getOnlineForegroundUsers(room),
-        profiles: getProfilesList(room),
-      });
+      if (!stillFg) {
+        const prof = room.profiles.get(currentDeviceId);
+        if (prof) {
+          prof.isOnline = false;
+          prof.lastSeenAt = Date.now();
+        }
+      }
+    }
+
+    io.to(currentRoomId).emit('online_users', {
+      onlineUsers: getOnlineForegroundUsers(room),
+      profiles: getProfilesList(room),
+    });
+
+    if (room.sockets.size === 0 && room.messages.size === 0) {
+      rooms.delete(currentRoomId);
     }
   });
 });
 
+// Sweep every 500ms: dual-timer expiry + 24h max unseen auto-wipe in RAM
+setInterval(() => {
+  const now = Date.now();
+  for (const [roomId, room] of rooms.entries()) {
+    const expiredForSender = [];
+    const expiredForReceiver = [];
+    const toRemove = [];
+
+    for (const [msgId, msg] of room.messages.entries()) {
+      if (now - msg.createdAt >= MAX_MESSAGE_AGE_MS) {
+        toRemove.push(msgId);
+        continue;
+      }
+
+      if (!msg.senderDeleted && now >= msg.senderExpiresAt) {
+        msg.senderDeleted = true;
+        expiredForSender.push(msgId);
+      }
+
+      if (
+        !msg.receiverDeleted &&
+        msg.receiverExpiresAt !== null &&
+        now >= msg.receiverExpiresAt
+      ) {
+        msg.receiverDeleted = true;
+        expiredForReceiver.push(msgId);
+      }
+
+      if (msg.senderDeleted && msg.receiverDeleted) {
+        toRemove.push(msgId);
+      }
+    }
+
+    if (expiredForSender.length > 0) {
+      io.to(roomId).emit('messages_expired_for_sender', { ids: expiredForSender });
+    }
+    if (expiredForReceiver.length > 0) {
+      io.to(roomId).emit('messages_expired_for_receiver', { ids: expiredForReceiver });
+    }
+    for (const id of toRemove) {
+      room.messages.delete(id);
+    }
+
+    if (room.sockets.size === 0 && room.messages.size === 0) {
+      rooms.delete(roomId);
+    }
+  }
+}, 500);
+
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log(`Ghost E2EE server listening on port ${PORT}`);
+  console.log(`Ghost ephemeral relay listening on port ${PORT}`);
 });
