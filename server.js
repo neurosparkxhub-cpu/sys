@@ -6,18 +6,14 @@ const cors = require('cors');
 // Optional Firebase Admin SDK (no permanent storage; only in-memory push token map)
 let adminMessaging = null;
 let fcmInitReason = 'not_configured';
-let fcmStep = 'start';
 try {
-  fcmStep = 'require_admin';
   const admin = require('firebase-admin');
-  fcmStep = 'read_env';
   const rawEnv =
     process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
     process.env.FIREBASE_SERVICE_ACCOUNT_B64 ||
     process.env.FIREBASE_ADMIN_JSON ||
     process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON;
   if (rawEnv) {
-    fcmStep = 'parse_env';
     let parsed;
     if (typeof rawEnv === 'string') {
       const trimmed = rawEnv.trim();
@@ -31,24 +27,23 @@ try {
       parsed = rawEnv;
     }
 
-    fcmStep = 'extract_fields';
-    const projectId = parsed && typeof parsed.project_id === 'string' ? parsed.project_id.trim() : '';
-    const clientEmail = parsed && typeof parsed.client_email === 'string' ? parsed.client_email.trim() : '';
-    const privateKeyRaw = parsed && typeof parsed.private_key === 'string' ? parsed.private_key : '';
-    const privateKey = privateKeyRaw.split('\\n').join('\n');
+    const projectId = parsed && parsed.project_id ? String(parsed.project_id).trim() : '';
+    const clientEmail = parsed && parsed.client_email ? String(parsed.client_email).trim() : '';
+    const privateKeyRaw = parsed && parsed.private_key ? String(parsed.private_key) : '';
+    const privateKey = privateKeyRaw.includes('\\n') ? privateKeyRaw.replace(/\\n/g, '\n') : privateKeyRaw;
 
     if (projectId && clientEmail && privateKey) {
-      fcmStep = 'init_app';
-      if (!admin.apps.length) {
+      const certObj = {
+        project_id: projectId,
+        client_email: clientEmail,
+        private_key: privateKey,
+      };
+      if (!admin.apps || admin.apps.length === 0) {
         admin.initializeApp({
-          credential: admin.credential.cert({
-            projectId,
-            clientEmail,
-            privateKey,
-          }),
+          credential: admin.credential.cert(certObj),
+          projectId,
         });
       }
-      fcmStep = 'messaging';
       adminMessaging = admin.messaging();
       fcmInitReason = 'enabled';
       console.log('Firebase Admin push wake-up enabled');
@@ -60,7 +55,7 @@ try {
   }
 } catch (err) {
   const msg = (err && err.message) ? String(err.message) : String(err);
-  fcmInitReason = `[${fcmStep}] ${msg}`;
+  fcmInitReason = `[init_app] ${msg}`;
   console.log('Firebase Admin optional init skipped:', fcmInitReason);
 }
 
@@ -76,7 +71,7 @@ app.get('/', (_req, res) => {
     service: 'Ghost Ephemeral Relay (Zero Disk Storage, Max 24h TTL)',
     fcmEnabled: Boolean(adminMessaging),
     fcmStatus: fcmInitReason,
-    relayBuild: 'v33',
+    relayBuild: 'v34',
     now: Date.now(),
   });
 });
