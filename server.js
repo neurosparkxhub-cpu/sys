@@ -7,7 +7,8 @@ const cors = require('cors');
 let adminMessaging = null;
 let fcmInitReason = 'not_configured';
 try {
-  const admin = require('firebase-admin');
+  const { initializeApp, cert, getApps } = require('firebase-admin/app');
+  const { getMessaging } = require('firebase-admin/messaging');
   const rawEnv =
     process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
     process.env.FIREBASE_SERVICE_ACCOUNT_B64 ||
@@ -33,18 +34,17 @@ try {
     const privateKey = privateKeyRaw.includes('\\n') ? privateKeyRaw.replace(/\\n/g, '\n') : privateKeyRaw;
 
     if (projectId && clientEmail && privateKey) {
-      const certObj = {
-        project_id: projectId,
-        client_email: clientEmail,
-        private_key: privateKey,
-      };
-      if (!admin.apps || admin.apps.length === 0) {
-        admin.initializeApp({
-          credential: admin.credential.cert(certObj),
-          projectId,
-        });
-      }
-      adminMessaging = admin.messaging();
+      const appInstance = getApps().length
+        ? getApps()[0]
+        : initializeApp({
+            credential: cert({
+              projectId,
+              clientEmail,
+              privateKey,
+            }),
+            projectId,
+          });
+      adminMessaging = getMessaging(appInstance);
       fcmInitReason = 'enabled';
       console.log('Firebase Admin push wake-up enabled');
     } else {
@@ -71,7 +71,7 @@ app.get('/', (_req, res) => {
     service: 'Ghost Ephemeral Relay (Zero Disk Storage, Max 24h TTL)',
     fcmEnabled: Boolean(adminMessaging),
     fcmStatus: fcmInitReason,
-    relayBuild: 'v34',
+    relayBuild: 'v35',
     now: Date.now(),
   });
 });
