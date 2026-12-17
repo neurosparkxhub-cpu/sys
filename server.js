@@ -6,14 +6,18 @@ const cors = require('cors');
 // Optional Firebase Admin SDK (no permanent storage; only in-memory push token map)
 let adminMessaging = null;
 let fcmInitReason = 'not_configured';
+let fcmStep = 'start';
 try {
+  fcmStep = 'require_admin';
   const admin = require('firebase-admin');
+  fcmStep = 'read_env';
   const rawEnv =
     process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
     process.env.FIREBASE_SERVICE_ACCOUNT_B64 ||
     process.env.FIREBASE_ADMIN_JSON ||
     process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON;
   if (rawEnv) {
+    fcmStep = 'parse_env';
     let parsed;
     if (typeof rawEnv === 'string') {
       const trimmed = rawEnv.trim();
@@ -27,12 +31,14 @@ try {
       parsed = rawEnv;
     }
 
+    fcmStep = 'extract_fields';
     const projectId = parsed && typeof parsed.project_id === 'string' ? parsed.project_id.trim() : '';
     const clientEmail = parsed && typeof parsed.client_email === 'string' ? parsed.client_email.trim() : '';
     const privateKeyRaw = parsed && typeof parsed.private_key === 'string' ? parsed.private_key : '';
-    const privateKey = privateKeyRaw.includes('\\n') ? privateKeyRaw.replace(/\\n/g, '\n') : privateKeyRaw;
+    const privateKey = privateKeyRaw.split('\\n').join('\n');
 
     if (projectId && clientEmail && privateKey) {
+      fcmStep = 'init_app';
       if (!admin.apps.length) {
         admin.initializeApp({
           credential: admin.credential.cert({
@@ -42,6 +48,7 @@ try {
           }),
         });
       }
+      fcmStep = 'messaging';
       adminMessaging = admin.messaging();
       fcmInitReason = 'enabled';
       console.log('Firebase Admin push wake-up enabled');
@@ -52,7 +59,8 @@ try {
     fcmInitReason = 'missing_firebase_env';
   }
 } catch (err) {
-  fcmInitReason = (err && err.message) ? String(err.message) : String(err);
+  const msg = (err && err.message) ? String(err.message) : String(err);
+  fcmInitReason = `[${fcmStep}] ${msg}`;
   console.log('Firebase Admin optional init skipped:', fcmInitReason);
 }
 
@@ -68,7 +76,7 @@ app.get('/', (_req, res) => {
     service: 'Ghost Ephemeral Relay (Zero Disk Storage, Max 24h TTL)',
     fcmEnabled: Boolean(adminMessaging),
     fcmStatus: fcmInitReason,
-    relayBuild: 'v32',
+    relayBuild: 'v33',
     now: Date.now(),
   });
 });
