@@ -5,6 +5,7 @@ const cors = require('cors');
 
 // Optional Firebase Admin SDK (no permanent storage; only in-memory push token map)
 let adminMessaging = null;
+let fcmInitReason = 'not_configured';
 try {
   const admin = require('firebase-admin');
   const rawEnv =
@@ -12,18 +13,26 @@ try {
     process.env.FIREBASE_ADMIN_JSON ||
     process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON ||
     '';
-  const rawJson = typeof rawEnv === 'string' ? rawEnv.trim() : JSON.stringify(rawEnv || '');
+  let rawJson = typeof rawEnv === 'string' ? rawEnv.trim() : JSON.stringify(rawEnv || '');
   if (rawJson.length > 0) {
-    const cred = JSON.parse(rawJson);
+    let parsed = JSON.parse(rawJson);
+    if (typeof parsed === 'string') {
+      parsed = JSON.parse(parsed);
+    }
     if (!admin.apps.length) {
       admin.initializeApp({
-        credential: admin.credential.cert(cred),
+        credential: admin.credential.cert(parsed),
       });
     }
     adminMessaging = admin.messaging();
+    fcmInitReason = 'enabled';
     console.log('Firebase Admin push wake-up enabled');
+  } else {
+    fcmInitReason = 'missing_env_value';
+    console.log('Firebase Admin optional init skipped: FIREBASE_SERVICE_ACCOUNT_JSON is empty');
   }
 } catch (err) {
+  fcmInitReason = err.message;
   console.log('Firebase Admin optional init skipped:', err.message);
 }
 
@@ -38,6 +47,7 @@ app.get('/', (_req, res) => {
     status: 'ok',
     service: 'Ghost Ephemeral Relay (Zero Disk Storage, Max 24h TTL)',
     fcmEnabled: Boolean(adminMessaging),
+    fcmStatus: fcmInitReason,
     now: Date.now(),
   });
 });
@@ -414,9 +424,7 @@ io.on('connection', (socket) => {
       profiles: getProfilesList(room),
     });
 
-    if (fcmToken) {
-      room.fcmTokens.add(String(fcmToken));
-    }
+
     if (room.sockets.size === 0 && room.messages.size === 0) {
       rooms.delete(currentRoomId);
     }
