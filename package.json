@@ -1,0 +1,16 @@
+{
+  "name": "ghostchat-backend",
+  "version": "2.0.0",
+  "description": "WhatsApp-style ephemeral chat, ticks, dual-timer auto-delete & WebRTC signaling server",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "ioredis": "^5.4.1",
+    "socket.io": "^4.7.5",
+    "firebase-admin": "^14.7.0"
+  }
+}
