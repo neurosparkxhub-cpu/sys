@@ -71,13 +71,6 @@ const io = new Server(server, {
   pingTimeout: 25000,
 });
 
-// Pure in-memory store ONLY (zero database, zero disk storage)
-// roomId -> {
-//   timerMs: number,
-//   messages: Map<msgId, msgObj>,
-//   sockets: Map<socketId, { name, deviceId, isBackground }>,
-//   profiles: Map<deviceId, { name, deviceId, isOnline, lastSeenAt, battery, networkType, wifiName, carrier, fcmToken }>
-// }
 const rooms = new Map();
 
 function getRoomId(username, password) {
@@ -211,6 +204,10 @@ io.on('connection', (socket) => {
       carrier: existing.carrier ?? '',
       fcmToken: fcmToken ? String(fcmToken) : (existing.fcmToken ?? ''),
     });
+
+    if (fcmToken) {
+      room.fcmTokens.add(String(fcmToken));
+    }
 
     const now = Date.now();
     const activeMessages = [];
@@ -435,14 +432,12 @@ io.on('connection', (socket) => {
       profiles: getProfilesList(room),
     });
 
-
     if (room.sockets.size === 0 && room.messages.size === 0) {
       rooms.delete(currentRoomId);
     }
   });
 });
 
-// Sweep every 500ms: dual-timer expiry + 24h max unseen auto-wipe in RAM
 setInterval(() => {
   const now = Date.now();
   for (const [roomId, room] of rooms.entries()) {
