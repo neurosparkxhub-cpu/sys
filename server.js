@@ -255,10 +255,6 @@ io.on('connection', (socket) => {
     const usedTimer = Number(timerMs) > 0 ? Number(timerMs) : room.timerMs;
     const msgId = clientMsgId || `m_${now}_${Math.random().toString(36).slice(2, 8)}`;
 
-    const hasPeerInRoom = Array.from(room.sockets.values()).some(
-      (s) => s.deviceId !== currentDeviceId
-    );
-
     const msg = {
       id: msgId,
       senderName: currentName,
@@ -269,7 +265,7 @@ io.on('connection', (socket) => {
       senderExpiresAt: now + usedTimer,
       receiverExpiresAt: null,
       seenAt: null,
-      status: hasPeerInRoom ? 'delivered' : 'sent',
+      status: 'sent',
       senderDeleted: false,
       receiverDeleted: false,
     };
@@ -294,7 +290,7 @@ io.on('connection', (socket) => {
     const msg = room.messages.get(messageId);
     if (!msg || msg.senderDeviceId === currentDeviceId) return;
 
-    if (msg.status === 'sent') {
+    if (msg.status !== 'seen') {
       msg.status = 'delivered';
       io.to(currentRoomId).emit('message_status', {
         id: msg.id,
