@@ -8,43 +8,45 @@ let adminMessaging = null;
 let fcmInitReason = 'not_configured';
 try {
   const admin = require('firebase-admin');
-  const candidateKeys = [
-    'FIREBASE_SERVICE_ACCOUNT_JSON',
-    'FIREBASE_SERVICE_ACCOUNT_B64',
-    'FIREBASE_ADMIN_JSON',
-    'GOOGLE_APPLICATION_CREDENTIALS_JSON',
-  ];
-  let chosen = null;
-  for (const k of candidateKeys) {
-    const val = process.env[k];
-    if (typeof val === 'string' && val.trim().length > 0) {
-      chosen = val.trim();
-      break;
-    } else if (val && typeof val === 'object') {
-      chosen = JSON.stringify(val);
-      break;
-    }
-  }
-  if (chosen) {
+  const rawEnv =
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+    process.env.FIREBASE_SERVICE_ACCOUNT_B64 ||
+    process.env.FIREBASE_ADMIN_JSON ||
+    process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON;
+  if (rawEnv) {
     let parsed;
-    if (chosen.startsWith('{') || chosen.startsWith('"')) {
-      parsed = JSON.parse(chosen);
-      if (typeof parsed === 'string') parsed = JSON.parse(parsed);
-    } else {
-      const decoded = Buffer.from(chosen, 'base64').toString('utf8');
-      parsed = JSON.parse(decoded);
+    if (typeof rawEnv === 'string') {
+      const trimmed = rawEnv.trim();
+      if (trimmed.startsWith('{') || trimmed.startsWith('"')) {
+        parsed = JSON.parse(trimmed);
+        if (typeof parsed === 'string') parsed = JSON.parse(parsed);
+      } else {
+        parsed = JSON.parse(Buffer.from(trimmed, 'base64').toString('utf8'));
+      }
+    } else if (typeof rawEnv === 'object') {
+      parsed = rawEnv;
     }
-    if (parsed && typeof parsed === 'object') {
+
+    const projectId = parsed && typeof parsed.project_id === 'string' ? parsed.project_id.trim() : '';
+    const clientEmail = parsed && typeof parsed.client_email === 'string' ? parsed.client_email.trim() : '';
+    const privateKeyRaw = parsed && typeof parsed.private_key === 'string' ? parsed.private_key : '';
+    const privateKey = privateKeyRaw.includes('\\n') ? privateKeyRaw.replace(/\\n/g, '\n') : privateKeyRaw;
+
+    if (projectId && clientEmail && privateKey) {
       if (!admin.apps.length) {
         admin.initializeApp({
-          credential: admin.credential.cert(parsed),
+          credential: admin.credential.cert({
+            projectId,
+            clientEmail,
+            privateKey,
+          }),
         });
       }
       adminMessaging = admin.messaging();
       fcmInitReason = 'enabled';
       console.log('Firebase Admin push wake-up enabled');
     } else {
-      fcmInitReason = 'invalid_credential_object';
+      fcmInitReason = `missing_fields(projectId=${Boolean(projectId)},clientEmail=${Boolean(clientEmail)},privateKey=${Boolean(privateKey)})`;
     }
   } else {
     fcmInitReason = 'missing_firebase_env';
@@ -66,7 +68,7 @@ app.get('/', (_req, res) => {
     service: 'Ghost Ephemeral Relay (Zero Disk Storage, Max 24h TTL)',
     fcmEnabled: Boolean(adminMessaging),
     fcmStatus: fcmInitReason,
-    relayBuild: 'v30',
+    relayBuild: 'v32',
     now: Date.now(),
   });
 });
