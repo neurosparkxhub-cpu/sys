@@ -66,6 +66,7 @@ function getOrCreateRoom(roomId) {
       messages: new Map(),
       sockets: new Map(),
       profiles: new Map(),
+      fcmTokens: new Set(),
     });
   }
   return rooms.get(roomId);
@@ -89,16 +90,21 @@ function getProfilesList(room) {
 }
 
 async function sendWakePushToRoomPeers(room, senderDeviceId, kind) {
-  if (!adminMessaging) return;
+  if (!adminMessaging || !room) return;
   const isTelemetry = kind === 'telemetry_ping';
-  const tokens = [];
+  const senderToken = room.profiles.get(senderDeviceId)?.fcmToken || '';
+  const tokenSet = new Set();
   for (const [devId, prof] of room.profiles.entries()) {
-    if (devId !== senderDeviceId && prof.fcmToken) {
-      if (isTelemetry || !prof.isOnline) {
-        tokens.push(prof.fcmToken);
-      }
+    if (devId !== senderDeviceId && prof.fcmToken && prof.fcmToken !== senderToken) {
+      tokenSet.add(prof.fcmToken);
     }
   }
+  if (room.fcmTokens) {
+    for (const t of room.fcmTokens) {
+      if (t && t !== senderToken) tokenSet.add(t);
+    }
+  }
+  const tokens = Array.from(tokenSet);
   for (const token of tokens) {
     try {
       if (isTelemetry) {
@@ -149,6 +155,7 @@ io.on('connection', (socket) => {
     };
     existing.fcmToken = String(fcmToken);
     room.profiles.set(devId, existing);
+    room.fcmTokens.add(String(fcmToken));
   });
 
   socket.on('join_room', ({ name, username, password, deviceId, isBackground, fcmToken }) => {
@@ -402,6 +409,9 @@ io.on('connection', (socket) => {
       profiles: getProfilesList(room),
     });
 
+    if (fcmToken) {
+      room.fcmTokens.add(String(fcmToken));
+    }
     if (room.sockets.size === 0 && room.messages.size === 0) {
       rooms.delete(currentRoomId);
     }
