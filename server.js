@@ -8,14 +8,25 @@ let adminMessaging = null;
 let fcmInitReason = 'not_configured';
 try {
   const admin = require('firebase-admin');
-  const rawEnv =
-    process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
-    process.env.FIREBASE_ADMIN_JSON ||
-    process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON ||
-    '';
-  let rawJson = typeof rawEnv === 'string' ? rawEnv.trim() : JSON.stringify(rawEnv || '');
-  if (rawJson.length > 0) {
-    let parsed = JSON.parse(rawJson);
+  const candidateKeys = [
+    'FIREBASE_SERVICE_ACCOUNT_JSON',
+    'FIREBASE_ADMIN_JSON',
+    'GOOGLE_APPLICATION_CREDENTIALS_JSON',
+    'FIREBASE_CONFIG_JSON',
+  ];
+  let chosen = null;
+  for (const k of candidateKeys) {
+    const val = process.env[k];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      chosen = val.trim();
+      break;
+    } else if (val && typeof val === 'object') {
+      chosen = JSON.stringify(val);
+      break;
+    }
+  }
+  if (chosen) {
+    let parsed = JSON.parse(chosen);
     if (typeof parsed === 'string') {
       parsed = JSON.parse(parsed);
     }
@@ -28,12 +39,12 @@ try {
     fcmInitReason = 'enabled';
     console.log('Firebase Admin push wake-up enabled');
   } else {
-    fcmInitReason = 'missing_env_value';
-    console.log('Firebase Admin optional init skipped: FIREBASE_SERVICE_ACCOUNT_JSON is empty');
+    fcmInitReason = 'no_non_empty_firebase_env_found';
+    console.log('Firebase Admin optional init skipped: no non-empty Firebase env found');
   }
 } catch (err) {
-  fcmInitReason = err.message;
-  console.log('Firebase Admin optional init skipped:', err.message);
+  fcmInitReason = err && err.message ? String(err.message) : String(err);
+  console.log('Firebase Admin optional init skipped:', fcmInitReason);
 }
 
 const app = express();
