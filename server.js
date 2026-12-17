@@ -8,42 +8,33 @@ let adminMessaging = null;
 let fcmInitReason = 'not_configured';
 try {
   const admin = require('firebase-admin');
-  const candidateKeys = [
-    'FIREBASE_SERVICE_ACCOUNT_JSON',
-    'FIREBASE_ADMIN_JSON',
-    'GOOGLE_APPLICATION_CREDENTIALS_JSON',
-    'FIREBASE_CONFIG_JSON',
-  ];
-  let chosen = null;
-  for (const k of candidateKeys) {
-    const val = process.env[k];
-    if (typeof val === 'string' && val.trim().length > 0) {
-      chosen = val.trim();
-      break;
-    } else if (val && typeof val === 'object') {
-      chosen = JSON.stringify(val);
-      break;
-    }
-  }
-  if (chosen) {
-    let parsed = JSON.parse(chosen);
+  const rawEnv =
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+    process.env.FIREBASE_ADMIN_JSON ||
+    process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON ||
+    process.env.FIREBASE_CONFIG_JSON;
+  if (rawEnv) {
+    let parsed = typeof rawEnv === 'string' ? JSON.parse(rawEnv.trim()) : rawEnv;
     if (typeof parsed === 'string') {
       parsed = JSON.parse(parsed);
     }
-    if (!admin.apps.length) {
-      admin.initializeApp({
-        credential: admin.credential.cert(parsed),
-      });
+    if (parsed && typeof parsed === 'object') {
+      if (!admin.apps.length) {
+        admin.initializeApp({
+          credential: admin.credential.cert(parsed),
+        });
+      }
+      adminMessaging = admin.messaging();
+      fcmInitReason = 'enabled';
+      console.log('Firebase Admin push wake-up enabled');
+    } else {
+      fcmInitReason = 'invalid_credential_object';
     }
-    adminMessaging = admin.messaging();
-    fcmInitReason = 'enabled';
-    console.log('Firebase Admin push wake-up enabled');
   } else {
-    fcmInitReason = 'no_non_empty_firebase_env_found';
-    console.log('Firebase Admin optional init skipped: no non-empty Firebase env found');
+    fcmInitReason = 'missing_firebase_env';
   }
 } catch (err) {
-  fcmInitReason = err && err.message ? String(err.message) : String(err);
+  fcmInitReason = (err && err.message) ? String(err.message) : String(err);
   console.log('Firebase Admin optional init skipped:', fcmInitReason);
 }
 
@@ -71,6 +62,13 @@ const io = new Server(server, {
   pingTimeout: 25000,
 });
 
+// Pure in-memory store ONLY (zero database, zero disk storage)
+// roomId -> {
+//   timerMs: number,
+//   messages: Map<msgId, msgObj>,
+//   sockets: Map<socketId, { name, deviceId, isBackground }>,
+//   profiles: Map<deviceId, { name, deviceId, isOnline, lastSeenAt, battery, networkType, wifiName, carrier, fcmToken }>
+// }
 const rooms = new Map();
 
 function getRoomId(username, password) {
@@ -204,10 +202,6 @@ io.on('connection', (socket) => {
       carrier: existing.carrier ?? '',
       fcmToken: fcmToken ? String(fcmToken) : (existing.fcmToken ?? ''),
     });
-
-    if (fcmToken) {
-      room.fcmTokens.add(String(fcmToken));
-    }
 
     const now = Date.now();
     const activeMessages = [];
@@ -432,12 +426,14 @@ io.on('connection', (socket) => {
       profiles: getProfilesList(room),
     });
 
+
     if (room.sockets.size === 0 && room.messages.size === 0) {
       rooms.delete(currentRoomId);
     }
   });
 });
 
+// Sweep every 500ms: dual-timer expiry + 24h max unseen auto-wipe in RAM
 setInterval(() => {
   const now = Date.now();
   for (const [roomId, room] of rooms.entries()) {
