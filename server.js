@@ -7,8 +7,13 @@ const cors = require('cors');
 let adminMessaging = null;
 try {
   const admin = require('firebase-admin');
-  const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-  if (rawJson && rawJson.trim().length > 0) {
+  const rawEnv =
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+    process.env.FIREBASE_ADMIN_JSON ||
+    process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON ||
+    '';
+  const rawJson = typeof rawEnv === 'string' ? rawEnv.trim() : JSON.stringify(rawEnv || '');
+  if (rawJson.length > 0) {
     const cred = JSON.parse(rawJson);
     if (!admin.apps.length) {
       admin.initializeApp({
